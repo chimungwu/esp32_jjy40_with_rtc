@@ -1,8 +1,8 @@
 /*
   ESP32-S / NodeMCU-32S Atomic Beacon V2 — chimungwu's JJY project, Arduino C++.
   Arduino-ESP32 3.x; WiFiManager (tzapu).
-  Classic ESP32: GPIO26 -> 1k ohm -> small loop coil -> GND.
-  ESP32-S2/S3: GPIO7 -> 1k ohm -> small loop coil -> GND.
+  Classic ESP32: GPIO26 -> 560 ohm -> small loop coil -> GND.
+  ESP32-S2/S3: GPIO7 -> 560 ohm -> small loop coil -> GND.
   Classic ESP32: optional GPIO2 onboard LED, active HIGH by default.
   S2/S3: LED disabled by default; verify your board before enabling.
   JJY defaults to JST (UTC+9), with optional UTC+8 payload; BPC and UI stay UTC+8.

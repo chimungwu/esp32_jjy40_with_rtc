@@ -15,7 +15,7 @@
 | ESP32-S3 DevKit | ESP32S3 Dev Module | GPIO7 | 預設停用 |
 | ESP32-S2 DevKit | ESP32S2 Dev Module | GPIO7 | 預設停用 |
 
-接線：**發射 GPIO → 1 kΩ 電阻 → 小型空心線圈 → GND**。傳統 ESP32 的 GPIO6–11 通常給快閃記憶體使用；GPIO2 是啟動綁定腳位，不要加會拉動啟動電位的負載。S2/S3 相機板等特殊板要核對 GPIO7；使用原生 USB 時，可依板型啟用 USB CDC on Boot。請遵守所在地射頻規範。
+接線：**發射 GPIO → 560 Ω 電阻 → 小型空心線圈 → GND**。傳統 ESP32 的 GPIO6–11 通常給快閃記憶體使用；GPIO2 是啟動綁定腳位，不要加會拉動啟動電位的負載。S2/S3 相機板等特殊板要核對 GPIO7；使用原生 USB 時，可依板型啟用 USB CDC on Boot。請遵守所在地射頻規範。
 
 ## 2. 發射設定
 
