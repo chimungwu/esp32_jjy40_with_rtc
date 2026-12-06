@@ -19,6 +19,7 @@
 #include <WebServer.h>
 #include <Preferences.h>
 #include <esp_sntp.h>
+#include <esp_wifi.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <sys/time.h>
@@ -39,7 +40,7 @@ constexpr int LED_ON=HIGH, LED_OFF=LOW;
 void statusLED(bool on){
   if(LED_PIN>=0) digitalWrite(LED_PIN,on?LED_ON:LED_OFF);
 }
-constexpr char VERSION[]="2.0.4";
+constexpr char VERSION[]="2.0.8";
 constexpr int MODES[]={40000,60000,68500};
 constexpr const char *MODE_LABELS[]={"JJY 40 kHz","JJY 60 kHz","BPC 68.5 kHz（實驗）"};
 constexpr uint32_t MAX_AGE=24UL*60*60*1000;
@@ -49,7 +50,19 @@ constexpr uint32_t MAX_AGE=24UL*60*60*1000;
 constexpr uint8_t HIGH_DUTY=128, JJY_WEAK_DUTY=8;
 WebServer web(80);
 Preferences prefs;
-String pass, formToken;
+String pass, formToken, deviceName, bootName, portalPass;
+constexpr const char *SETUP_WIFI="JJY-Beacon-Setup";
+constexpr const char *DEFAULT_HOST="atomic-beacon";
+constexpr const char *NTP_LABELS[]={"自動備援","台灣國家標準時間","Cloudflare","Google Public NTP","NTP Pool"};
+constexpr const char *NTP_HOSTS[]={"","clock.stdtime.gov.tw","time.cloudflare.com","time.google.com","pool.ntp.org"};
+constexpr int NTP_COUNT=sizeof(NTP_HOSTS)/sizeof(*NTP_HOSTS);
+int ntpSource=0;
+std::atomic<bool> configBusy{false};
+std::atomic<uint32_t> syncedAt{0};
+enum class SyncResult { Idle, Pending, Success, Timeout, Offline };
+SyncResult manualSync=SyncResult::Idle;
+uint32_t manualSince=0, manualGen=0, portalRequestedAt=0;
+bool portalRequested=false;
 struct BeaconSettings { int mode, minutes, schedule, jjyOffset; bool weakCarrier; };
 constexpr uint32_t packSettings(BeaconSettings s);
 constexpr BeaconSettings unpackSettings(uint32_t v);
@@ -68,7 +81,7 @@ std::atomic<uint32_t> savedConfig{packSettings({0,5,-1,9,false})};
 BeaconSettings currentSettings(){return unpackSettings(savedConfig.load());}
 std::atomic<int> command{0}, state{0}, reason{0};
 std::atomic<uint32_t> lastSync{0}, generation{0};
-std::atomic<bool> synced{false}, rfReady{false};
+std::atomic<bool> synced{false}, rfReady{false}, wifiOnline{false}, bootPending{false};
 std::atomic<int> remaining{0}, activeMode{-1}, activeOffset{0};
 std::atomic<uint32_t> pwmHz{0};
 std::atomic<bool> activeWeakCarrier{false};
@@ -78,7 +91,7 @@ bool fresh(){
 }
 void timeUpdated(struct timeval *tv){
   if(tv && tv->tv_sec >= 1704067200){
-    lastSync.store(millis()); generation.fetch_add(1); synced.store(true);
+    syncedAt.store(uint32_t(tv->tv_sec)); lastSync.store(millis()); synced.store(true); generation.fetch_add(1);
   }
 }
 int transmitOffset(int selected,int jjyHours){
@@ -162,7 +175,8 @@ int64_t pulseWidth(int selected,int8_t symbol){
   return symbol<0?200000:(symbol?500000:800000);
 }
 void configureNtp(){
-  configTime(0,0,"time.stdtime.gov.tw","time.google.com","pool.ntp.org");
+  if(ntpSource==0) configTime(0,0,NTP_HOSTS[1],NTP_HOSTS[2],NTP_HOSTS[4]);
+  else configTime(0,0,NTP_HOSTS[ntpSource],nullptr,nullptr);
 }
 void rfWake(void *task){xTaskNotifyGive(static_cast<TaskHandle_t>(task));}
 
@@ -171,7 +185,7 @@ void rfTask(void *unused){
   esp_timer_handle_t timer=nullptr;
   esp_timer_create_args_t args{};
   args.callback=rfWake; args.arg=self; args.dispatch_method=ESP_TIMER_TASK; args.name="beacon-edge";
-  if(esp_timer_create(&args,&timer)!=ESP_OK){rfReady.store(false);reason.store(3);carrier(false);vTaskDelete(nullptr);return;}
+  if(esp_timer_create(&args,&timer)!=ESP_OK){bootPending.store(false);rfReady.store(false);reason.store(3);carrier(false);vTaskDelete(nullptr);return;}
 
   ClockSample anchor{};
   RfPlan plan{};
@@ -215,14 +229,31 @@ void rfTask(void *unused){
   for(;;){
     int cmd=command.exchange(0);
     const BeaconSettings config=currentSettings();
-    if(cmd==2) stop(1);
-    else if(cmd==1 && state.load()==0) start(config);
-
-    if(cmd!=2 && state.load()==0 && config.schedule>=0 && fresh()){
+    if(config.schedule>=0) bootPending.store(false);
+    int dueDay=-1;
+    if(config.schedule>=0 && fresh()){
       tm taiwan=zoneTime(time(nullptr),8);
-      int day=(taiwan.tm_year+1900)*1000+taiwan.tm_yday;
-      if(config.schedule==taiwan.tm_hour*60+taiwan.tm_min && lastScheduleDay!=day){
-        lastScheduleDay=day;start(config);
+      if(config.schedule==taiwan.tm_hour*60+taiwan.tm_min){
+        dueDay=(taiwan.tm_year+1900)*1000+taiwan.tm_yday;
+      }
+    }
+    // Manual actions take precedence over the once-per-boot session.
+    if(cmd==2){
+      bootPending.store(false);
+      if(dueDay>=0) lastScheduleDay=dueDay;
+      stop(1);
+    }else if(cmd==1 && state.load()==0){
+      bootPending.store(false);
+      if(dueDay>=0) lastScheduleDay=dueDay;
+      start(config);
+    }else if(state.load()==0 && !configBusy.load()){
+      if(bootPending.load() && wifiOnline.load() && freshForStart()){
+        bootPending.store(false);
+        if(dueDay>=0) lastScheduleDay=dueDay;
+        start(config);
+      }else if(wifiOnline.load() && dueDay>=0 && lastScheduleDay!=dueDay){
+        lastScheduleDay=dueDay;
+        start(config);
       }
     }
 
@@ -313,7 +344,10 @@ bool validNumber(const String &s,int lo,int hi,int &out){
 }
 void redirectHome(){web.sendHeader("Location","/");web.send(303,"text/plain","");}
 const char *stateName(){
-  switch(state.load()){case 1:return "等待整分鐘";case 2:return "授時中";case 3:return "等待最新 NTP";default:return "待機";}
+  switch(state.load()){case 1:return "等待整分鐘";case 2:return "授時中";case 3:return "等待最新 NTP";default:
+    if(bootPending.load()) return wifiOnline.load()?"開機後等待 NTP":"開機後等待 Wi-Fi";
+    return "待機";
+  }
 }
 const char *reasonName(){
   switch(reason.load()){
@@ -323,6 +357,94 @@ const char *reasonName(){
     case 6:return "未收到最新 NTP，未發射";case 7:return "錯過脈衝邊界，等下一個整分鐘重試";
     case 8:return "NTP 時差過大，等下一個整分鐘重試";default:return "—";
   }
+}
+String jsonString(const String &value){
+  String out="\"";
+  for(unsigned i=0;i<value.length();i++){
+    unsigned char c=value[i];
+    if(c=='"'||c=='\\'){out+='\\';out+=char(c);}
+    else if(c<0x20){char esc[7];snprintf(esc,sizeof(esc),"\\u%04x",unsigned(c));out+=esc;}
+    else out+=char(c);
+  }
+  return out+"\"";
+}
+const char *syncStatus(){
+  switch(manualSync){
+    case SyncResult::Pending:return "pending";
+    case SyncResult::Success:return "success";
+    case SyncResult::Timeout:return "timeout";
+    case SyncResult::Offline:return "offline";
+    default:return "idle";
+  }
+}
+bool validHost(const String &s){
+  if(!s.length()||s.length()>32||s[0]=='-'||s[s.length()-1]=='-')return false;
+  for(unsigned i=0;i<s.length();i++){
+    char c=s[i];
+    if(!((c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='-'))return false;
+  }
+  return true;
+}
+bool idleForConfig(){return state.load()==0 && activeMode.load()<0 && command.load()==0 && !configBusy.load();}
+void handleNtp(){
+  if(!lanRequest(true))return;
+  if(!idleForConfig()){web.send(409,"text/plain; charset=utf-8","請在待機時同步");return;}
+  int selected;
+  if(!validNumber(web.arg("ntpSource"),0,NTP_COUNT-1,selected)){
+    web.send(400,"text/plain; charset=utf-8","NTP 來源無效");return;
+  }
+  if(selected!=ntpSource && prefs.putInt("ntp-source",selected)!=sizeof(int)){
+    web.send(500,"text/plain; charset=utf-8","無法儲存來源");return;
+  }
+  ntpSource=selected;configBusy.store(true);
+  manualSync=SyncResult::Pending;manualGen=generation.load();manualSince=millis();
+  configureNtp();
+  web.send(202,"text/plain","");
+}
+void handleDeviceName(){
+  if(!lanRequest(true))return;
+  String name=web.arg("deviceName");
+  name.trim();name.toLowerCase();
+  if(!validHost(name)){
+    web.send(400,"text/plain; charset=utf-8","主機名稱只能用 1–32 個英數字和連字號，連字號不能放在首尾。");return;
+  }
+  if(name!=deviceName && prefs.putString("device-name",name)==0){
+    web.send(500,"text/plain; charset=utf-8","無法儲存主機名稱");return;
+  }
+  deviceName=name;
+  web.sendHeader("Location","/?device=1#device");
+  web.send(303,"text/plain","");
+}
+void handleWifiPortal(){
+  if(!lanRequest(true))return;
+  if(!idleForConfig()||bootPending.load()){web.send(409,"text/plain; charset=utf-8","請在待機時切換網路");return;}
+  char key[13];
+  snprintf(key,sizeof(key),"AB-%08lx",(unsigned long)esp_random());
+  portalPass=key;configBusy.store(true);portalRequested=true;portalRequestedAt=millis();
+  web.sendHeader("Cache-Control","no-store");
+  web.send(202,"application/json","{\"ssid\":"+jsonString(SETUP_WIFI)+",\"key\":"+jsonString(portalPass)+"}");
+}
+void runWifiPortal(){
+  wifi_config_t old{};
+  const bool haveOld=esp_wifi_get_config(WIFI_IF_STA,&old)==ESP_OK && old.sta.ssid[0]!=0;
+  WiFi.setAutoReconnect(false);
+  web.stop();
+  WiFiManager wm;
+  wm.setDebugOutput(false);wm.setConfigPortalTimeout(180);wm.setSaveConnectTimeout(20);
+  wm.setBreakAfterConfig(true);
+  const char* menu[]={"wifi","exit"};wm.setMenu(menu,2);
+  const bool connected=wm.startConfigPortal(SETUP_WIFI,portalPass.c_str());
+  portalPass="";
+  WiFi.mode(WIFI_STA);
+  if(!connected && haveOld){
+    WiFi.disconnect(false,false);
+    esp_wifi_set_storage(WIFI_STORAGE_FLASH);
+    esp_wifi_set_config(WIFI_IF_STA,&old);
+    WiFi.begin();
+  }
+  WiFi.setAutoReconnect(true);
+  wifiOnline.store(false);configBusy.store(false);
+  web.begin();
 }
 void sendStatus(){
   if(!lanRequest())return;
@@ -340,7 +462,14 @@ void sendStatus(){
   json+=",\"jjyOffset\":"+String(config.jjyOffset)+",\"activeOffset\":"+String(activeOffset.load());
   json+=",\"modeId\":"+String(config.mode)+",\"minutes\":"+String(config.minutes)+",\"schedule\":"+String(config.schedule);
   json+=",\"weakCarrier\":"+String(config.weakCarrier?"true":"false")+
-    ",\"activeWeakCarrier\":"+String(activeWeakCarrier.load()?"true":"false")+"}";
+    ",\"activeWeakCarrier\":"+String(activeWeakCarrier.load()?"true":"false");
+  const uint32_t last=syncedAt.load();
+  char lastStamp[32]="";
+  if(last){tm tw=zoneTime(last,8);strftime(lastStamp,sizeof(lastStamp),"%Y-%m-%d %H:%M:%S",&tw);}
+  json+=",\"ntpSource\":"+String(ntpSource)+",\"ntpSync\":"+jsonString(syncStatus())+
+        ",\"lastNtp\":"+jsonString(lastStamp)+",\"network\":"+jsonString(WiFi.SSID())+
+        ",\"ip\":"+jsonString(WiFi.localIP().toString())+",\"host\":"+jsonString(bootName)+
+        ",\"configBusy\":"+(configBusy.load()?"true":"false")+"}";
   web.sendHeader("Cache-Control","no-store");
   web.send(200,"application/json; charset=utf-8",json);
 }
@@ -349,35 +478,177 @@ void home(){
   const BeaconSettings config=currentSettings();
   String p=R"HTML(<!doctype html><html lang="zh-Hant"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>阿銘的電波校時器 V2</title>
-<style>body{font:16px system-ui,sans-serif;background:#edf3f7;color:#173042;margin:0;padding:20px}
-main{max-width:560px;margin:auto}section{background:white;border-radius:15px;padding:18px;margin:12px 0}
-h1{font-size:25px}h2{font-size:18px}label{display:block;margin:14px 0 6px}
-select,input,button{font:inherit;padding:10px;border:1px solid #bacbd6;border-radius:8px;box-sizing:border-box}
-select,input{width:100%}button{background:#146b7d;color:white;cursor:pointer}button.stop{background:#a33b3b}
-small{color:#536b7a}form{margin:8px 0}#state{font-size:24px;font-weight:700}</style>
-<main><h1>📡 電波校時器</h1><small>韌體 v__BEACON_VERSION__</small><section><small>台灣時間 UTC+8</small><h2 id="clock">--</h2>
-<div id="state">--</div><p><strong id="active-freq">讀取發射狀態…</strong></p><p id="active-zone">--</p><p id="detail">--</p>
-<form method="post" action="/stop"><input type="hidden" name="csrf" value="__BEACON_FORM_TOKEN__"><button class="stop">停止發射</button></form></section>
-<section><h2>授時設定</h2>__SAVE_RESULT__
+<style>
+:root{color-scheme:light;--ink:#203a36;--muted:#53655c;--accent:#244f42;--line:#dcd3bc;--brass:#9c7643;--serif:"Songti TC","Noto Serif CJK TC","PMingLiU",Georgia,serif}
+*{box-sizing:border-box}
+body{font:16px/1.55 system-ui,sans-serif;color:var(--ink);margin:0;padding:clamp(12px,4vw,28px);background:radial-gradient(ellipse at 50% 0,#fbf7ec,#e9e3d3 90%);background-attachment:fixed;min-height:100vh}
+main{max-width:650px;margin:auto}
+header{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:4px 0 14px;padding:0 0 12px;border-bottom:1px solid #aa895866}.brand{display:flex;align-items:center;gap:12px}.emblem{width:38px;height:38px;padding:6px;border:1px solid #9c7643;border-radius:50%;color:#755529;flex:none}
+h1{font:700 clamp(20px,5vw,30px)/1.16 var(--serif);margin:1px 0 0;letter-spacing:.055em}.brand small,.panel-index,.hours-unit{font:650 .68rem/1.3 ui-monospace,monospace;letter-spacing:.13em;color:#77582b}
+small{color:var(--muted)}.version{padding:3px 8px;background:#faf6e9;border:1px solid #c7b592;border-radius:4px;color:#695432;white-space:nowrap;font:600 .7rem/1.4 ui-monospace,monospace}
+section{background:#fffdf6;border:1px solid var(--line);border-radius:13px;padding:clamp(14px,4.5vw,25px);margin:12px 0;box-shadow:0 7px 20px #57442512}
+h2{font:700 19px/1.3 var(--serif);margin:0}.panel-head{display:flex;align-items:baseline;gap:8px;border-bottom:1px solid #dcd3bc;padding-bottom:9px}
+.hero{border:1px solid #b09566;background:linear-gradient(155deg,#fffdf4,#f3ecdc);box-shadow:inset 0 0 0 3px #fff9e9,0 9px 20px #57442516;color:var(--ink);--flip-top:#fffef8;--flip-bottom:#f2ebda}.clock-meta{display:flex;align-items:center;justify-content:space-between;gap:6px}.clock-meta .clock-label{border-left:2px solid var(--brass);padding-left:8px}
+.clock-label{display:block;color:#436258;letter-spacing:.08em;font-size:.8rem}
+#clock{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:clamp(3px,1.4vw,9px);margin:10px 0 5px;font:800 clamp(32px,12vw,88px)/1 system-ui,sans-serif;font-variant-numeric:tabular-nums;color:#234b41}
+.colon{font-size:.65em;color:#906d3e;padding-bottom:.14em}
+.flip{position:relative;isolation:isolate;aspect-ratio:1.49;border-radius:.10em;background:linear-gradient(var(--flip-top) 50%,var(--flip-bottom) 50%);box-shadow:inset 0 0 0 1px #7959234a,0 4px 7px #6a54311e}
+.flip::after{position:absolute;content:"";width:100%;top:50%;border-top:1px solid #7c623959;pointer-events:none;z-index:4}
+.face,.leaf{position:absolute;inset:0;display:grid;place-items:center;border-radius:inherit}
+.leaf{visibility:hidden;pointer-events:none;backface-visibility:hidden;transform-origin:center}
+.flip.changing .out{visibility:visible;background:var(--flip-top);clip-path:inset(0 0 50% 0);animation:flip-out .17s ease-in both}
+.flip.changing .in{visibility:visible;background:var(--flip-bottom);clip-path:inset(50% 0 0 0);animation:flip-in .19s .17s ease-out both}
+@keyframes flip-out{0%{transform:perspective(280px) rotateX(0deg)}100%{transform:perspective(280px) rotateX(-90deg);visibility:hidden}}
+@keyframes flip-in{0%{transform:perspective(280px) rotateX(90deg)}100%{transform:perspective(280px) rotateX(0deg);visibility:hidden}}
+@media(prefers-reduced-motion:reduce){.flip.changing .leaf{visibility:hidden;animation:none}}
+#clock-date{display:block;min-height:1.6em;color:#52645a;font-variant-numeric:tabular-nums}
+.status-panel{margin-top:14px;padding-top:13px;border-top:1px solid #c2ad81}
+#state{display:inline-block;color:#24474b;background:#e4ece3;border-radius:4px;padding:3px 11px;font-size:.9rem;font-weight:700}
+.hero[data-state="running"] #state{background:#e0eadf;color:#25483a}.hero[data-state="running"] #state::before{content:"";display:inline-block;width:7px;height:7px;margin-right:7px;border-radius:50%;background:#35744f;box-shadow:0 0 0 2px #35744f25;vertical-align:1px}
+.hero p{margin:7px 0;color:#425950;overflow-wrap:anywhere}
+.hero #active-freq{color:#263f37;font-variant-numeric:tabular-nums}#detail{font-size:.85rem}
+label{display:block;margin:14px 0 5px;font-weight:650;font-size:.92rem}
+select,input,button{font:inherit;min-height:44px;padding:9px 12px;border:1px solid #beb298;border-radius:7px}
+select,input{width:100%;background:#f9f6ed;color:var(--ink);min-width:0}
+button{background:var(--accent);color:white;cursor:pointer;font-weight:650}
+button#save{background:#efe9da;color:#335449}
+button.stop{margin-top:4px;background:#fff9f0;border-color:#c2a18b;color:#823e39}
+button:disabled{opacity:.56;cursor:default}
+:focus-visible{outline:3px solid #edaa42;outline-offset:2px}
+.setting-group{padding:13px 0 15px;border-bottom:1px solid #e3dac6}
+.setting-name{display:flex;gap:8px;align-items:baseline;margin:0;color:var(--ink);font:700 16px/1.35 var(--serif)}
+.step-no{font:600 .68rem/1.3 ui-monospace,monospace;letter-spacing:.08em;color:#77582b}
+.settings-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:8px 14px}
+.settings-grid label{margin-top:8px}.fine-print{display:block;margin-top:8px;line-height:1.4}
+@media(min-width:540px){.settings-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.signal-extra label{margin-top:10px}}
+.actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 4px}.actions button{flex:1 1 150px}
+#action-note{display:block;min-height:2.6em;margin-top:8px;line-height:1.4}
+[hidden]{display:none!important}
+.ntp-tools{margin-top:12px;padding-top:12px;border-top:1px solid #c2ad8170}
+.ntp-tools .settings-grid{align-items:end}.ntp-tools button{width:100%}
+#ntp-note{margin-top:7px;min-height:1.4em}.network-readout{overflow-wrap:anywhere;margin:8px 0}
+#portal-help{white-space:pre-line;background:#edf3e9;border:1px solid #a9bca8;padding:9px;color:var(--ink);border-radius:7px;overflow-wrap:anywhere}
+[role=status]{background:#e0f3e8;color:#194d3b;border-radius:10px;padding:8px 12px}
+</style>
+<main><header><div class="brand">
+<svg class="emblem" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="2" fill="currentColor"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4m8.4 0a6 6 0 0 0 0-8.4M4.9 4.9a10 10 0 0 0 0 14.2m14.2 0a10 10 0 0 0 0-14.2"/></svg>
+<div><small>ATOMIC BEACON</small><h1>電波校時器</h1></div></div><small class="version">韌體 v__BEACON_VERSION__</small></header>
+<section class="hero" id="dashboard" aria-label="台灣時間與授時狀態">
+<div class="clock-meta"><span class="clock-label">台灣時間 UTC+8</span><span class="hours-unit" aria-hidden="true">24H · LOCAL</span></div>
+<div id="clock" role="img" aria-label="等待時間同步">
+<span class="flip" aria-hidden="true"><span class="face">--</span><span class="leaf out"></span><span class="leaf in"></span></span><span class="colon" aria-hidden="true">:</span>
+<span class="flip" aria-hidden="true"><span class="face">--</span><span class="leaf out"></span><span class="leaf in"></span></span><span class="colon" aria-hidden="true">:</span>
+<span class="flip" aria-hidden="true"><span class="face">--</span><span class="leaf out"></span><span class="leaf in"></span></span>
+</div>
+<small id="clock-date">等待時間同步</small>
+<div class="status-panel">
+<div id="state">讀取中</div><p><strong id="active-freq">讀取發射狀態…</strong></p><p id="active-zone">—</p><p id="detail">—</p>
+<form method="post" action="/stop"><input type="hidden" name="csrf" value="__BEACON_FORM_TOKEN__"><button class="stop" type="submit">停止發射</button></form>
+<form method="post" action="/ntp" class="ntp-tools" id="ntp-form">
+<input type="hidden" name="csrf" value="__BEACON_FORM_TOKEN__">
+<div class="settings-grid"><div><label for="ntp-source">NTP 校時來源</label><select id="ntp-source" name="ntpSource">)HTML";
+  for(int i=0;i<NTP_COUNT;i++) p+="<option value='"+String(i)+"'"+(ntpSource==i?" selected":"")+">"+NTP_LABELS[i]+"</option>";
+  p+=R"HTML(</select></div><button id="sync-ntp" type="submit" disabled>立即同步 NTP</button></div>
+<small id="ntp-note" class="fine-print" role="status">儲存來源並校準裝置時間，不會手動發射。</small></form>
+</div></section>
+<section><div class="panel-head"><h2>授時設定</h2><span class="panel-index" aria-hidden="true">CONFIG</span></div>__SAVE_RESULT__
 <form method="post" action="/settings"><input type="hidden" name="csrf" value="__BEACON_FORM_TOKEN__">
-<label for="mode">要發射的頻率</label><select id="mode" name="mode" required>)HTML";
+<div class="setting-group"><h3 class="setting-name"><span class="step-no" aria-hidden="true">01</span>發射訊號</h3>
+<div class="settings-grid"><div><label for="mode">頻率</label><select id="mode" name="mode" required>)HTML";
   for(int i=0;i<3;i++)p+="<option value='"+String(i)+"'"+(config.mode==i?" selected":"")+">"+MODE_LABELS[i]+"</option>";
-  p+="</select><div id='jjy-zone-row'><label for='jjy-zone'>JJY 送出的時間</label><select id='jjy-zone' name='jjyOffset'>";
+  p+="</select></div><div><label for='minutes'>發射長度（分鐘）</label><input id='minutes' name='minutes' type='number' min='3' max='15' required value='"+String(config.minutes)+"'></div></div>";
+  p+="<div id='jjy-zone-row' class='settings-grid signal-extra'><div><label for='jjy-zone'>JJY 送出的時間</label><select id='jjy-zone' name='jjyOffset'>";
   p+="<option value='9'"+String(config.jjyOffset==9?" selected":"")+">日本標準時間（UTC+9）</option>";
-  p+="<option value='8'"+String(config.jjyOffset==8?" selected":"")+">台灣時間（UTC+8，給使用日本時間設定的錶）</option>";
-  p+="</select><label for='jjy-wave'>JJY 波形</label><select id='jjy-wave' name='weakCarrier'>";
-  p+="<option value='0'"+String(!config.weakCarrier?" selected":"")+">相容模式：弱段關閉載波（OOK）</option>";
-  p+="<option value='1'"+String(config.weakCarrier?" selected":"")+">比較模式：弱段保留弱載波</option>";
-  p+="</select></div>";
-  p+="<label>發射時間（分鐘，3–15）</label><input name='minutes' type='number' min='3' max='15' required value='"+String(config.minutes)+"'>";
+  p+="<option value='8'"+String(config.jjyOffset==8?" selected":"")+">台灣時間（UTC+8）</option>";
+  p+="</select></div><div><label for='jjy-wave'>JJY 波形</label><select id='jjy-wave' name='weakCarrier'>";
+  p+="<option value='0'"+String(!config.weakCarrier?" selected":"")+">相容｜弱段關載波</option>";
+  p+="<option value='1'"+String(config.weakCarrier?" selected":"")+">比較｜弱段保留載波</option>";
+  p+="</select></div></div><small class='fine-print' id='bpc-note' hidden>BPC 固定使用台灣時間，為實驗模式。</small></div>";
   int sc=config.schedule;char hhmm[6]="03:00";
   if(sc>=0)snprintf(hhmm,sizeof(hhmm),"%02d:%02d",sc/60,sc%60);
-  p+="<label><input style='width:auto' type='checkbox' name='daily' "+String(sc>=0?"checked":"")+"> 每日定時授時（台灣時間）</label>";
-  p+="<input type='time' name='when' value='"+String(hhmm)+"'>";
-  p+=R"HTML(<p><button id="save" type="submit">儲存設定</button> <button id="start" type="submit" formaction="/start">儲存並開始授時</button></p></form>)HTML";
-  p+=R"HTML(<small>「儲存設定」不會發射；開始後等下一個整分鐘。BPC 固定使用台灣時間。只在待機時可儲存。</small></section>
-<script>async function poll(){try{let r=await fetch('/status',{cache:'no-store'});if(!r.ok)throw Error();
-let s=await r.json();document.querySelector('#clock').textContent=s.time;
+  p+="<div class='setting-group'><h3 class='setting-name'><span class='step-no' aria-hidden='true'>02</span>自動授時</h3><div class='settings-grid'><div><label for='run-mode'>啟動方式</label><select id='run-mode' name='runMode' required>";
+  p+="<option value='immediate'"+String(sc<0?" selected":"")+">立刻（插電連網後）</option>";
+  p+="<option value='scheduled'"+String(sc>=0?" selected":"")+">定時（每天固定時間）</option></select></div>";
+  p+="<div id='schedule-row'><label for='when'>每日授時時間（台灣時間）</label>";
+  p+="<input id='when' type='time' name='when' value='"+String(hhmm)+"'></div></div><small class='fine-print' id='run-help'></small></div>";
+  p+=R"HTML(<small id="action-note">儲存只更新設定，不會開始發射。</small><div class="actions">
+<button id="save" type="submit">只儲存設定</button><button id="start" type="submit" formaction="/start">儲存並開始授時</button>
+</div></form></section>
+<section id="device"><div class="panel-head"><h2>網路與裝置</h2><span class="panel-index" aria-hidden="true">NETWORK</span></div>__DEVICE_RESULT__
+<p class="network-readout">目前 Wi-Fi：<strong id="net-ssid">—</strong><br>本機 IP：<strong id="net-ip">—</strong><br>目前主機名稱：<strong id="net-host">—</strong></p>
+<form method="post" action="/device-name"><input type="hidden" name="csrf" value="__BEACON_FORM_TOKEN__">
+<label for="device-name">區網主機名稱</label>
+<input id="device-name" name="deviceName" type="text" required maxlength="32" value="__DEVICE_NAME__" autocapitalize="off" spellcheck="false">
+<small class="fine-print">使用英文字母、數字或連字號，下次開機生效。控制頁仍可用 IP 開啟。</small>
+<div class="actions"><button type="submit">儲存名稱</button></div></form>
+<form method="post" action="/wifi-setup" id="portal-form" class="setting-group">
+<input type="hidden" name="csrf" value="__BEACON_FORM_TOKEN__">
+<button id="open-portal" type="submit" disabled>切換 Wi-Fi</button>
+<small id="portal-note" class="fine-print">開啟有密碼的配網熱點，限待機時使用。</small>
+<pre id="portal-help" hidden></pre></form>
+</section>)HTML";
+  p+=R"HTML(<script>
+const clock=document.querySelector('#clock');
+const cards=Array.from(clock.querySelectorAll('.flip'));
+function showClock(stamp,fallback){
+ const match=/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(stamp);
+ const digits=match?match.slice(4):['--','--','--'];
+ clock.setAttribute('aria-label',match?'台灣時間 '+digits.join(':'):fallback);
+ document.querySelector('#clock-date').textContent=match?match[1]+' 年 '+match[2]+' 月 '+match[3]+' 日':fallback;
+ cards.forEach((card,i)=>{
+   const face=card.querySelector('.face'),old=face.textContent,n=digits[i];
+   if(old===n)return;
+   card.classList.remove('changing');
+   face.textContent=n;
+   if(old==='--'||n==='--')return;
+   card.querySelector('.out').textContent=old;
+   card.querySelector('.in').textContent=n;
+   void card.offsetWidth;
+   card.classList.add('changing');
+ });
+}
+const ntpForm=document.querySelector('#ntp-form'),ntpButton=document.querySelector('#sync-ntp'),ntpNote=document.querySelector('#ntp-note');
+const portalForm=document.querySelector('#portal-form'),portalButton=document.querySelector('#open-portal');
+let ntpPosting=false,portalPosting=false,ntpError='';
+async function formPost(form){
+ const ctl=new AbortController(), timeout=setTimeout(()=>ctl.abort(),4500);
+ try{return await fetch(form.action,{method:'POST',body:new URLSearchParams(new FormData(form)),signal:ctl.signal});}
+ finally{clearTimeout(timeout);}
+}
+ntpForm.addEventListener('submit',async e=>{
+ e.preventDefault();if(ntpPosting||ntpButton.disabled)return;
+ ntpPosting=true;ntpButton.disabled=true;ntpNote.textContent='正在向所選來源要求時間…';
+ try{const r=await formPost(ntpForm);ntpError=r.ok?'':await r.text();}
+ catch(e){ntpError='未能送出同步，請確認區網連線。';}
+ finally{ntpPosting=false;if(ntpError)ntpNote.textContent=ntpError;}
+});
+portalForm.addEventListener('submit',async e=>{
+ e.preventDefault();if(portalPosting||portalButton.disabled)return;
+ if(!confirm('切換 Wi-Fi 時，控制頁會暫時離線。現在開啟配網熱點？'))return;
+ portalPosting=true;portalButton.disabled=true;
+ try{
+  const r=await formPost(portalForm);if(!r.ok)throw new Error(await r.text());
+  const q=await r.json(),guide=document.querySelector('#portal-help');
+  guide.hidden=false;guide.textContent='連到 Wi-Fi：'+q.ssid+'\n臨時密碼：'+q.key+'\n開啟 http://192.168.4.1 選新網路。熱點約開放 3 分鐘。\n換網路後，到路由器的裝置列表查新 IP。';
+ }catch(e){document.querySelector('#portal-note').textContent=e.message||'未能開啟配網熱點。';}
+ finally{portalPosting=false;}
+});
+async function poll(){
+ const ctl=new AbortController(), deadline=setTimeout(()=>ctl.abort(),3000);
+ try{
+ const r=await fetch('/status',{cache:'no-store',signal:ctl.signal});if(!r.ok)throw Error();
+ const s=await r.json();
+ showClock(s.ntp?s.time:'','等待時間同步');
+ const busy=!!s.activeMode||s.configBusy;
+ ntpButton.disabled=busy||ntpPosting;portalButton.disabled=busy||portalPosting||s.state.startsWith('開機後');
+ document.querySelector('#net-ssid').textContent=s.network||'—';
+ document.querySelector('#net-ip').textContent=s.ip||'—';
+ document.querySelector('#net-host').textContent=s.host||'—';
+ if(!ntpPosting){
+  const copy={pending:'正在同步，等候 NTP 回應…',success:'已完成這次同步',timeout:'同步逾時，未收到新時間',offline:'Wi-Fi 中斷，未完成這次同步'};
+  ntpNote.textContent=ntpError||(copy[s.ntpSync]||'儲存來源並校準裝置時間，不會手動發射。')+(s.lastNtp?'｜上次成功：'+s.lastNtp:'');
+ }
+ document.querySelector('#dashboard').dataset.state=s.state==='授時中'?'running':'idle';
 document.querySelector('#state').textContent=s.state;
 document.querySelector('#active-freq').textContent=s.activeMode?
  ((s.state==='授時中'?'正在發射：':'準備發射：')+s.activeMode+(s.pwmHz?'（PWM '+s.pwmHz.toLocaleString('zh-TW')+' Hz）':''))
@@ -387,14 +658,36 @@ document.querySelector('#active-zone').textContent=(s.activeMode?'本次送出�
  (activeZone===8?'台灣時間（UTC+8）':activeZone===9?'日本標準時間（UTC+9）':'—')+
  ((s.activeMode||s.mode).startsWith('JJY')?
    ((s.activeMode?s.activeWeakCarrier:s.weakCarrier)?'｜弱段保留載波':'｜相容模式（弱段關閉載波）'):'');
-document.querySelector('#start').disabled=!!s.activeMode;document.querySelector('#save').disabled=!!s.activeMode;
-document.querySelector('#detail').textContent=(s.ntp?'NTP 已同步':'等待 NTP')+'｜剩餘 '+Math.max(0,s.remaining)+' 秒｜'+s.reason;
-}catch(e){document.querySelector('#state').textContent='連線中斷';document.querySelector('#active-freq').textContent='目前無法確認發射頻率';document.querySelector('#active-zone').textContent='—';} }
+document.querySelector('#start').disabled=busy;document.querySelector('#save').disabled=!!s.activeMode;
+document.querySelector('#action-note').textContent=s.activeMode?'正在準備或授時中，請先停止再變更設定。':'只儲存不會發射；手動開始會等下一個整分鐘。';
+document.querySelector('#detail').textContent=(s.ntp?'NTP 已同步':'等待 NTP')+(s.activeMode?'｜剩餘 '+Math.max(0,s.remaining)+' 秒':'')+(s.reason&&s.reason!=='—'?'｜'+s.reason:'');
+ }catch(e){
+ showClock('','裝置連線中斷');
+ document.querySelector('#dashboard').dataset.state='offline';
+ document.querySelector('#state').textContent='連線中斷';
+ document.querySelector('#active-freq').textContent='目前無法確認發射頻率';
+ document.querySelector('#active-zone').textContent='—';
+ document.querySelector('#detail').textContent='—';
+ ntpButton.disabled=true;portalButton.disabled=true;
+ document.querySelector('#start').disabled=true;
+ document.querySelector('#save').disabled=true;
+ document.querySelector('#action-note').textContent='裝置離線，重新連上後才能操作。';
+ }finally{clearTimeout(deadline);setTimeout(poll,1000);}
+}
 const modeSelect=document.querySelector('#mode');
-const syncZoneField=()=>{document.querySelector('#jjy-zone-row').hidden=modeSelect.value==='2';};
+const syncZoneField=()=>{const bpc=modeSelect.value==='2';document.querySelector('#jjy-zone-row').hidden=bpc;document.querySelector('#bpc-note').hidden=!bpc;};
 modeSelect.addEventListener('change',syncZoneField);syncZoneField();
-poll();setInterval(poll,1000);</script></main></html>)HTML";
+const runMode=document.querySelector('#run-mode');
+const syncScheduleField=()=>{
+ const scheduled=runMode.value==='scheduled';
+ document.querySelector('#schedule-row').hidden=!scheduled;
+ document.querySelector('#run-help').textContent=scheduled?'每天到指定時間才自動授時。':'開機連上 Wi-Fi 並校時後，自動授時一次。';
+};
+runMode.addEventListener('change',syncScheduleField);syncScheduleField();
+poll();</script></main></html>)HTML";
   p.replace("__BEACON_FORM_TOKEN__",formToken);
+  p.replace("__DEVICE_NAME__",deviceName);
+  p.replace("__DEVICE_RESULT__",web.arg("device")=="1"?"<p role='status'>主機名稱已儲存，下次開機生效。</p>":"");
   p.replace("__BEACON_VERSION__",VERSION);
   p.replace("__SAVE_RESULT__",web.arg("saved")=="1"?"<p role='status'>設定已儲存。</p>":"");
   web.sendHeader("Cache-Control","no-store");web.send(200,"text/html; charset=utf-8",p);
@@ -402,6 +695,7 @@ poll();setInterval(poll,1000);</script></main></html>)HTML";
 void handleSettings(bool beginTransmission){
   if(!lanRequest(true))return;
   if(state.load()!=0||command.load()!=0){web.send(409,"text/plain","Stop RF first.");return;}
+  if(beginTransmission && configBusy.load()){web.send(409,"text/plain","Finish network setup first.");return;}
   if(beginTransmission && !rfReady.load()){web.send(503,"text/plain","PWM unavailable");return;}
   BeaconSettings requested=currentSettings();
   if(!validNumber(web.arg("mode"),0,2,requested.mode)||
@@ -415,7 +709,11 @@ void handleSettings(bool beginTransmission){
     requested.weakCarrier=wave==1;
   }
   requested.schedule=-1;
-  if(web.hasArg("daily")){
+  const String runMode=web.arg("runMode");
+  if(runMode!="immediate" && runMode!="scheduled"){
+    web.send(400,"text/plain","Invalid automatic start mode; reload the settings page.");return;
+  }
+  if(runMode=="scheduled"){
     String s=web.arg("when");int h,mi;
     if(s.length()!=5||s[2]!=':'||!validNumber(s.substring(0,2),0,23,h)||
        !validNumber(s.substring(3),0,59,mi)){web.send(400,"text/plain","Invalid daily time");return;}
@@ -438,6 +736,11 @@ void setup(){
   Serial.begin(115200);delay(300);
   Serial.printf("RF GPIO: %d; status LED GPIO: %d\n", RF_PIN, LED_PIN);
   prefs.begin("beacon-v2",false);
+  ntpSource=constrain(prefs.getInt("ntp-source",0),0,NTP_COUNT-1);
+  deviceName=prefs.getString("device-name",DEFAULT_HOST);
+  if(!validHost(deviceName))deviceName=DEFAULT_HOST;
+  bootName=deviceName;
+  WiFi.setHostname(bootName.c_str());
   const uint32_t packed=prefs.getUInt("config-v1",UINT32_MAX);
   const BeaconSettings oldConfig{
     constrain(prefs.getInt("mode",0),0,2),
@@ -446,6 +749,7 @@ void setup(){
     prefs.getInt("jjyOffset",9)==8?8:9,false
   };
   savedConfig.store(packed<(1UL<<19)&&validSettings(unpackSettings(packed))?packed:packSettings(oldConfig));
+  bootPending.store(currentSettings().schedule<0);
   pass=prefs.getString("admin","");
   if(pass.length()<8){
     char secret[17];snprintf(secret,sizeof(secret),"%08lx%08lx",(unsigned long)esp_random(),(unsigned long)esp_random());
@@ -457,26 +761,45 @@ void setup(){
   rfReady.store(ledcAttach(RF_PIN,40000,8));
   if(rfReady.load())carrier(false);
   WiFi.mode(WIFI_STA);WiFi.setAutoReconnect(true);
-  WiFiManager wm;wm.setConfigPortalTimeout(180);
+  WiFiManager wm;wm.setDebugOutput(false);wm.setConfigPortalTimeout(180);
   if(!wm.autoConnect("JJY-Beacon-ESP32",pass.c_str())){Serial.println("WiFi setup failed; retrying");WiFi.begin();}
   sntp_set_time_sync_notification_cb(timeUpdated);
-  configureNtp();
   web.on("/",HTTP_GET,home);web.on("/status",HTTP_GET,sendStatus);
+  web.on("/ntp",HTTP_POST,handleNtp);
+  web.on("/device-name",HTTP_POST,handleDeviceName);
+  web.on("/wifi-setup",HTTP_POST,handleWifiPortal);
   web.on("/settings",HTTP_POST,[](){handleSettings(false);});
   web.on("/start",HTTP_POST,[](){handleSettings(true);});
   web.on("/stop",HTTP_POST,[](){if(!lanRequest(true))return;command.store(2);redirectHome();});
   web.begin();
   if(xTaskCreate(rfTask,"beacon-rf",4096,nullptr,3,nullptr)!=pdPASS){
-    rfReady.store(false);reason.store(3);carrier(false);
+    bootPending.store(false);rfReady.store(false);reason.store(3);carrier(false);
   }
   Serial.print("Web IP: ");Serial.println(WiFi.localIP());
 }
 void loop(){
-  if(requestNtp.exchange(false) && WiFi.status()==WL_CONNECTED) configureNtp();
+  if(portalRequested && (uint32_t)(millis()-portalRequestedAt)>=1800){
+    portalRequested=false;
+    if(state.load()==0){runWifiPortal();return;}
+    portalPass="";configBusy.store(false);
+  }
+  const bool online=WiFi.status()==WL_CONNECTED;
+  const bool becameOnline=online && !wifiOnline.load();
+  wifiOnline.store(online);
+  if(online){
+    const bool resync=requestNtp.exchange(false);
+    if(becameOnline || resync) configureNtp();
+  }
+  if(manualSync==SyncResult::Pending){
+    if(generation.load()!=manualGen) manualSync=SyncResult::Success;
+    else if(!online) manualSync=SyncResult::Offline;
+    else if((uint32_t)(millis()-manualSince)>=SYNC_WAIT_MS) manualSync=SyncResult::Timeout;
+    if(manualSync!=SyncResult::Pending)configBusy.store(false);
+  }
   web.handleClient();
   static uint32_t retry=0;static IPAddress previous;
-  if(WiFi.status()!=WL_CONNECTED && millis()-retry>=30000){retry=millis();WiFi.reconnect();}
-  if(WiFi.status()==WL_CONNECTED && WiFi.localIP()!=previous){
+  if(!online && millis()-retry>=30000){retry=millis();WiFi.reconnect();}
+  if(online && (becameOnline || WiFi.localIP()!=previous)){
     previous=WiFi.localIP();Serial.print("Web IP: ");Serial.println(previous);
   }
   delay(2);
